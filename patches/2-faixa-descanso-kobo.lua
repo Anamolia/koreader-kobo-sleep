@@ -84,6 +84,7 @@ local TEXTOS = {
         menu_cartoes = "Cartões de progresso (Kobo)",
         menu_meta = "Meta diária: %d min",
         menu_meta_titulo = "Meta diária de leitura",
+        menu_android = "Tela de bloqueio (Kobo)",
     },
     en = {
         repouso = "Sleeping",
@@ -101,6 +102,7 @@ local TEXTOS = {
         menu_cartoes = "Progress cards (Kobo)",
         menu_meta = "Daily goal: %d min",
         menu_meta_titulo = "Daily reading goal",
+        menu_android = "Lock screen (Kobo)",
     },
 }
 
@@ -571,13 +573,53 @@ end
 -- Menu: Tela de descanso → Papel de parede → Sobreposição na capa
 --------------------------------------------------------------------------------------
 
+-- Bigme B6: regrava a imagem da tela de bloqueio (2-bigme-capa-bloqueio.lua), se instalado
+local function atualizarBigme()
+    local bigme = package.loaded["bigme_capa"]
+    if bigme and bigme.regravar then bigme.regravar() end
+end
+
 local function itemEstilo(texto_func, valor, separador)
     return {
         text_func = texto_func,
         checked_func = function() return estilo() == valor end,
-        callback = function() G_reader_settings:saveSetting(CHAVE_ESTILO, valor) end,
+        callback = function()
+            G_reader_settings:saveSetting(CHAVE_ESTILO, valor)
+            atualizarBigme()
+        end,
         radio = true,
         separator = separador,
+    }
+end
+
+--- Itens do submenu (estilo e meta diária).
+local function itensMenu()
+    return {
+        itemEstilo(function() return textos().menu_nenhuma end, "nenhum"),
+        itemEstilo(function() return textos().menu_faixa end, "faixa"),
+        itemEstilo(function() return textos().menu_cartoes end, "cartoes", true),
+        {
+            text_func = function() return string.format(textos().menu_meta, metaMinutos()) end,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                local SpinWidget = require("ui/widget/spinwidget")
+                UIManager:show(SpinWidget:new{
+                    title_text = textos().menu_meta_titulo,
+                    value = metaMinutos(),
+                    value_min = 1,
+                    value_max = 600,
+                    value_step = 5,
+                    value_hold_step = 15,
+                    unit = "min",
+                    default_value = META_PADRAO,
+                    callback = function(spin)
+                        G_reader_settings:saveSetting(CHAVE_META, spin.value)
+                        atualizarBigme()
+                        if touchmenu_instance then touchmenu_instance:updateItems() end
+                    end,
+                })
+            end,
+        },
     }
 end
 
@@ -603,32 +645,7 @@ local function acrescentarAoMenu(menu)
             local tipo = G_reader_settings:readSetting("screensaver_type")
             return tipo == "cover" or tipo == "document_cover"
         end,
-        sub_item_table = {
-            itemEstilo(function() return textos().menu_nenhuma end, "nenhum"),
-            itemEstilo(function() return textos().menu_faixa end, "faixa"),
-            itemEstilo(function() return textos().menu_cartoes end, "cartoes", true),
-            {
-                text_func = function() return string.format(textos().menu_meta, metaMinutos()) end,
-                keep_menu_open = true,
-                callback = function(touchmenu_instance)
-                    local SpinWidget = require("ui/widget/spinwidget")
-                    UIManager:show(SpinWidget:new{
-                        title_text = textos().menu_meta_titulo,
-                        value = metaMinutos(),
-                        value_min = 1,
-                        value_max = 600,
-                        value_step = 5,
-                        value_hold_step = 15,
-                        unit = "min",
-                        default_value = META_PADRAO,
-                        callback = function(spin)
-                            G_reader_settings:saveSetting(CHAVE_META, spin.value)
-                            if touchmenu_instance then touchmenu_instance:updateItems() end
-                        end,
-                    })
-                end,
-            },
-        },
+        sub_item_table = itensMenu(),
     })
 end
 
@@ -643,4 +660,47 @@ dofile = function(caminho, ...) -- luacheck: ignore
         if not ok then logger.warn("descanso-kobo: menu:", erro) end
     end
     return resultado
+end
+
+--------------------------------------------------------------------------------------
+-- Android (Bigme B6): o KOReader não desenha a tela de descanso; quem mostra a capa no
+-- bloqueio é o 2-bigme-capa-bloqueio.lua, que pede a sobreposição por aqui.
+--------------------------------------------------------------------------------------
+
+package.loaded["descanso_kobo"] = {
+    --- Widgets da sobreposição para uma tela sw x sh, cada um com overlap_offset {x, y}.
+    sobreposicao = function(ui, sw, sh)
+        local qual = estilo()
+        if qual == "nenhum" then return {} end
+        return qual == "cartoes" and criarCartoes(ui, sw, sh) or criarFaixa(ui, sw, sh)
+    end,
+}
+
+-- Sem tela de descanso no Android, o menu dela não existe: o submenu entra no lugar
+-- dele, em Configurações → Tela.
+if Device:isAndroid() and not Device:supportsScreensaver() then
+    local item_menu = {
+        name = "descanso_kobo",
+        addToMainMenu = function(_, menu_items)
+            if menu_items.screensaver then return end
+            menu_items.screensaver = {
+                text_func = function() return textos().menu_android end,
+                sub_item_table = itensMenu(),
+            }
+        end,
+    }
+    local function registrar(ui)
+        if ui and ui.menu and ui.menu.registerToMainMenu then
+            ui.menu:registerToMainMenu(item_menu)
+        end
+    end
+    for _, modulo in ipairs{ "apps/reader/readerui", "apps/filemanager/filemanager" } do
+        local Classe = require(modulo)
+        local init_classe = Classe.init
+        Classe.init = function(self, ...)
+            local resultado = init_classe(self, ...)
+            pcall(registrar, self)
+            return resultado
+        end
+    end
 end
